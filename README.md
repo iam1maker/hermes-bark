@@ -5,7 +5,7 @@ cron results, CLI output, agent-composed links, and optional failure alerts land
 your iPhone. One-way by design — no inbound stream, no reply channel, and a server
 `200` means *queued to APNs*, not *seen on the phone*.
 
-![Bark notifications settings page](docs/settings-page.png)
+![Bark settings page](docs/settings-page.png)
 
 Plugin `hermes-bark` · kind `platform` · Hermes `>=0.23.2` · MIT
 

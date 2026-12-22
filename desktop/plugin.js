@@ -150,7 +150,10 @@ async function api(path, options) {
 }
 const post = (path, body, opts) => api(path, { method: 'POST', body: body || {}, ...(opts || {}) })
 
-async function refresh(quiet) {
+let refreshInFlight = false
+async function refresh(quiet, force) {
+  if (refreshInFlight && !force) return
+  refreshInFlight = true
   try {
     const snap = await api('/status', { timeoutMs: 15000 })
     store.snap = snap
@@ -159,6 +162,8 @@ async function refresh(quiet) {
   } catch (error) {
     store.error = String((error && error.message) || error)
     if (!quiet) toast(store.error, 'error')
+  } finally {
+    refreshInFlight = false
   }
   publish()
 }
@@ -585,7 +590,7 @@ function Header({ snap }) {
     }, h(Bell, { size: 19 })),
     hs('div', { key: 't', style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }, children: [
       hs('div', { key: 'l1', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }, children: [
-        h('h1', { style: { margin: 0, fontSize: FS.title, fontWeight: 650, letterSpacing: '-0.015em', lineHeight: '24px' } }, t('Bark notifications')),
+        h('h1', { style: { margin: 0, fontSize: FS.title, fontWeight: 650, letterSpacing: '-0.015em', lineHeight: '24px' } }, t('Bark')),
         hs('span', {
           style: {
             display: 'inline-flex',
@@ -1214,13 +1219,22 @@ function BarkPage() {
   useStore()
   T = useBarkT()
   useEffect(() => {
-    refresh(true)
-    const id = setInterval(() => refresh(true), 12000)
-    const onFocus = () => refresh(true)
+    refresh(true, true)
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      refresh(true, false)
+    }
+    const id = setInterval(tick, 12000)
+    const onVis = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') refresh(true, false)
+    }
+    const onFocus = () => refresh(true, false)
     window.addEventListener('focus', onFocus)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
     return () => {
       clearInterval(id)
       window.removeEventListener('focus', onFocus)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
 
@@ -1290,7 +1304,7 @@ function BarkPage() {
 
 export default {
   id: ID,
-  name: t('Bark notifications'),
+  name: t('Bark'),
   description: t('Bark iOS push: channel status, device mapping, notify rules, test push and delivery log'),
   register(ctx) {
     CTX = ctx
@@ -1299,12 +1313,12 @@ export default {
     const withLang = path => path + (path.includes('?') ? '&' : '?') + 'lang=' + (isChinese() ? 'zh' : 'en')
     REST = (path, options) => ctx.rest(withLang(path), options)
 
-    ctx.register({ id: 'nav', area: 'sidebar.nav', data: { codicon: 'bell', label: t('Bark notifications'), path: ROUTE } })
+    ctx.register({ id: 'nav', area: 'sidebar.nav', data: { codicon: 'bell', label: t('Bark'), path: ROUTE } })
 
     ctx.register({
       id: 'page',
       area: 'routes',
-      title: t('Bark notifications'),
+      title: t('Bark'),
       data: { path: ROUTE },
       render: () => h(BarkPage, {})
     })
@@ -1315,7 +1329,7 @@ export default {
       order: 236,
       data: {
         id: 'hermes-bark.open',
-        label: t('Bark notifications'),
+        label: t('Bark'),
         keywords: ['bark', 'push', 'notification', 'ios'],
         run: () => host.navigate(ROUTE)
       }

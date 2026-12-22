@@ -1,6 +1,6 @@
 {
   "name": "hermes-bark",
-  "label": "Bark notifications",
+  "label": "Bark",
   "description": "Bark iOS push channel: server probe, device mapping, notify rules, test push and delivery log",
   "icon": "Bell",
   "version": "0.2.0",
