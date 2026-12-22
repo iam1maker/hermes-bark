@@ -137,11 +137,28 @@ def _status_filter(rule: dict) -> list:
     return []
 
 
+_MAX_TURN_STARTS = 256
+
+
+def _remember_turn_start(session: str) -> None:
+    if session in _TURN_START:
+        return
+    if len(_TURN_START) >= _MAX_TURN_STARTS:
+        oldest = next(iter(_TURN_START), None)
+        if oldest is not None:
+            _TURN_START.pop(oldest, None)
+    _TURN_START[session] = _now()
+
+
 def _debounced(session_id: str) -> bool:
     now = _now()
     last = _LAST_SENT.get(session_id, 0.0)
     if now - last < _DEBOUNCE_SECONDS:
         return True
+    if len(_LAST_SENT) >= _MAX_TURN_STARTS:
+        oldest = next(iter(_LAST_SENT), None)
+        if oldest is not None:
+            _LAST_SENT.pop(oldest, None)
     _LAST_SENT[session_id] = now
     return False
 
@@ -152,21 +169,22 @@ def _debounced(session_id: str) -> bool:
 def on_pre_llm_call(**kwargs: Any) -> None:
     """Mark the start of a turn (first LLM call after the previous session end)."""
     session = str(kwargs.get("session_id") or "")
-    if session and session not in _TURN_START:
-        _TURN_START[session] = _now()
+    if session:
+        _remember_turn_start(session)
 
 
 def on_session_end(**kwargs: Any) -> None:
+    session = str(kwargs.get("session_id") or "")
+    started = _TURN_START.pop(session, None) if session else None
     settings = load_from_config()
     rule = settings.rule("turn_end")
     if not rule.get("enabled"):
         return
-    session = str(kwargs.get("session_id") or "")
     status = "failed" if kwargs.get("failed") else "interrupted" if kwargs.get("interrupted") else "completed"
     wanted = _status_filter(rule) or ["failed", "interrupted"]
     if status not in wanted:
         return
-    elapsed = _now() - _TURN_START.pop(session, _now())
+    elapsed = _now() - (started if started is not None else _now())
     if status == "completed" and elapsed < float(rule.get("min_duration_s") or 0):
         return
     if _debounced(session):

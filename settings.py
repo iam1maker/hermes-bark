@@ -163,15 +163,28 @@ def env_aliases() -> dict[str, str]:
 # -- settings surfaces -------------------------------------------------------
 
 
+def _plugin_settings_from_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        from hermes_cli.plugins import _plugin_settings_entry
+
+        entry = _plugin_settings_entry(cfg, PLUGIN_ID) or {}
+        values = entry.get("settings") or {}
+        return {str(k): v for k, v in values.items()} if isinstance(values, Mapping) else {}
+    except Exception:  # noqa: BLE001 — settings must never break a send
+        return {}
+
+
+def _platform_extra_from_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    platform = (cfg.get("platforms") or {}).get("bark") or {}
+    return dict(platform.get("extra") or {})
+
+
 def plugin_settings() -> dict[str, Any]:
     """``plugins.entries.hermes-bark.settings`` (empty on any failure)."""
     try:
         from hermes_cli.config import load_config_readonly
-        from hermes_cli.plugins import _plugin_settings_entry
 
-        entry = _plugin_settings_entry(load_config_readonly() or {}, PLUGIN_ID) or {}
-        values = entry.get("settings") or {}
-        return {str(k): v for k, v in values.items()} if isinstance(values, Mapping) else {}
+        return _plugin_settings_from_cfg(load_config_readonly() or {})
     except Exception:  # noqa: BLE001 — settings must never break a send
         return {}
 
@@ -181,11 +194,29 @@ def platform_extra() -> dict:
     try:
         from hermes_cli.config import load_config_readonly
 
-        cfg = load_config_readonly() or {}
+        return _platform_extra_from_cfg(load_config_readonly() or {})
     except Exception:  # noqa: BLE001
         return {}
-    platform = (cfg.get("platforms") or {}).get("bark") or {}
-    return dict(platform.get("extra") or {})
+
+
+def _config_file_sig() -> tuple[int, int] | None:
+    try:
+        from hermes_cli.config import get_config_path
+
+        st = Path(get_config_path()).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _bark_env_sig() -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted(
+            (k, v)
+            for k, v in os.environ.items()
+            if k.startswith("BARK_") and isinstance(v, str) and v
+        )
+    )
 
 
 def _device_key(alias: str, spec: Any) -> tuple[str, bool]:
@@ -313,10 +344,16 @@ def _build_notify(values: dict[str, Any], provenance: dict[str, str], extra: dic
     return notify
 
 
-def load_settings(extra: Optional[Mapping[str, Any]] = None) -> Settings:
+def load_settings(
+    extra: Optional[Mapping[str, Any]] = None,
+    *,
+    stored: Optional[Mapping[str, Any]] = None,
+) -> Settings:
     """Merged view: ``plugins.entries.hermes-bark.settings`` over ``platforms.bark.extra``."""
-    extra = dict(platform_extra() if extra is None else extra)
-    stored = plugin_settings()
+    extra_map = dict(platform_extra() if extra is None else extra)
+    stored_map = dict(plugin_settings() if stored is None else stored)
+    extra = extra_map
+    stored = stored_map
 
     values: dict[str, Any] = {}
     provenance: dict[str, str] = {}
@@ -402,5 +439,39 @@ def load_settings(extra: Optional[Mapping[str, Any]] = None) -> Settings:
     )
 
 
-def load_from_config() -> Settings:
-    return load_settings(platform_extra())
+_CONFIG_SETTINGS_CACHE: tuple[tuple[int, int], int, tuple[tuple[str, str], ...], Settings] | None = None
+
+
+def load_from_config(*, force_reload: bool = False) -> Settings:
+    """Load merged Bark settings from one config snapshot, cached on (config mtime/size, env)."""
+    global _CONFIG_SETTINGS_CACHE
+    try:
+        import hermes_cli.config as _cfg_mod
+
+        loader_id = id(_cfg_mod.load_config_readonly)
+        sig = _config_file_sig()
+    except Exception:  # noqa: BLE001
+        loader_id = 0
+        sig = None
+
+    if not force_reload and sig is not None and _CONFIG_SETTINGS_CACHE is not None:
+        cached_sig, cached_loader, cached_env, cached_settings = _CONFIG_SETTINGS_CACHE
+        if cached_sig == sig and cached_loader == loader_id:
+            env_sig = _bark_env_sig()
+            if cached_env == env_sig:
+                return cached_settings
+
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+    except Exception:  # noqa: BLE001
+        cfg = {}
+
+    extra = _platform_extra_from_cfg(cfg)
+    stored = _plugin_settings_from_cfg(cfg)
+    resolved = load_settings(extra=extra, stored=stored)
+
+    if sig is not None:
+        _CONFIG_SETTINGS_CACHE = (sig, loader_id, _bark_env_sig(), resolved)
+    return resolved

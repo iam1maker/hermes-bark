@@ -89,18 +89,35 @@ def record(*, source: str, ok: bool, alias: str = "", device: str = "", body: st
         logger.debug("[bark] delivery log unwritable", exc_info=True)
 
 
+_LINE_STATE: dict[Path, tuple[int, int]] = {}  # path -> (line_count, byte_size)
+
+
 def _rotate(path: Path) -> None:
+    try:
+        st = path.stat()
+    except OSError:
+        _LINE_STATE.pop(path, None)
+        return
+    prev = _LINE_STATE.get(path)
+    if prev is not None:
+        prev_lines, prev_size = prev
+        # File shrank externally (clear/truncate): resync once from disk.
+        if st.st_size >= prev_size and prev_lines <= MAX_LINES:
+            _LINE_STATE[path] = (prev_lines, st.st_size)
+            return
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return
     if len(lines) <= MAX_LINES:
+        _LINE_STATE[path] = (len(lines), st.st_size)
         return
     kept = lines[-KEEP_LINES:]
     try:
         tmp = path.with_suffix(".tmp")
         tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
         tmp.replace(path)
+        _LINE_STATE[path] = (len(kept), path.stat().st_size)
     except OSError:
         pass
 
@@ -134,6 +151,7 @@ def clear() -> bool:
     path = log_path()
     if path is None:
         return False
+    _LINE_STATE.pop(path, None)
     try:
         path.unlink(missing_ok=True)
         return True
@@ -141,9 +159,8 @@ def clear() -> bool:
         return False
 
 
-def stats() -> dict[str, Any]:
-    """Counts the page's hero card can show without re-scanning the file."""
-    entries = recent(400)
+def stats_from_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute hero-card counters from an already-loaded newest-first event list."""
     today = datetime.now().astimezone().date().isoformat()
     sent = sum(1 for item in entries if item.get("ok"))
     failed = sum(1 for item in entries if not item.get("ok"))
@@ -156,3 +173,7 @@ def stats() -> dict[str, Any]:
         "today": today_count,
         "last": last,
     }
+
+def stats() -> dict[str, Any]:
+    """Counts the page's hero card can show without re-scanning the file."""
+    return stats_from_entries(recent(400))

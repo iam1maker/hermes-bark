@@ -19,6 +19,7 @@ import ipaddress
 import random
 import re
 import time
+import weakref
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
@@ -235,11 +236,49 @@ def _retry_after(resp: Any) -> Optional[float]:
     return min(value, 5.0) if value > 0 else None
 
 
+_POOLED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, Any]]" = weakref.WeakKeyDictionary()
+
+
+def _get_pooled_client(httpx: Any, timeout: float, client_kwargs: dict) -> Any:
+    """Reuse keep-alive AsyncClient per running event loop and transport config."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(timeout=timeout, **client_kwargs)
+    bucket = _POOLED_CLIENTS.setdefault(loop, {})
+    key = (
+        round(float(timeout), 3),
+        str(client_kwargs.get("proxy") or ""),
+        bool(client_kwargs.get("trust_env", True)),
+    )
+    client = bucket.get(key)
+    if client is None or getattr(client, "is_closed", False):
+        client = httpx.AsyncClient(timeout=timeout, **client_kwargs)
+        bucket[key] = client
+    return client
+
+
+async def reset_clients() -> None:
+    """Close and drop any pooled AsyncClients belonging to the running loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    bucket = _POOLED_CLIENTS.pop(loop, None)
+    if not bucket:
+        return
+    for client in list(bucket.values()):
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 async def _push_http(
     httpx: Any, url: str, body: Mapping[str, Any], *,
     timeout: float, attempts: int, client_kwargs: dict, device_key: str,
 ) -> dict:
-    """One push attempt sequence with a fixed transport configuration."""
+    """One push attempt sequence with a pooled keep-alive transport."""
     last: dict = {"error": "bark push not attempted", "error_kind": "transient",
                   "retryable": False, "never_left": True}
     started = time.monotonic()
@@ -249,66 +288,61 @@ async def _push_http(
         extra["status"] = status
         return extra
 
-    async with httpx.AsyncClient(timeout=timeout, **client_kwargs) as client:
-        for attempt in range(max(1, attempts)):
-            try:
-                resp = await client.post(url, json=body)
-            except Exception as exc:  # noqa: BLE001 — every transport error becomes a result
-                retryable = _never_left(exc)
-                last = _timing({
-                    "error": redact(f"Bark request failed: {type(exc).__name__}: {exc}", device_key),
-                    "error_kind": "transient", "retryable": retryable,
-                    "never_left": retryable,
-                })
-                if attempt + 1 < attempts and retryable:
-                    await asyncio.sleep(_backoff(attempt))
-                    continue
-                return last
-
-            status = resp.status_code
-            if status == 429 or 500 <= status < 600:
-                kind = classify_status(status)
-                last = _timing({
-                    "error": redact(f"Bark HTTP {status}: {resp.text[:200]}", device_key),
-                    "error_kind": kind, "retryable": True,
-                    # The server answered, so the request provably left this host.
-                    # Retryable is not the same claim as never-left.
-                    "never_left": False,
-                }, status)
-                if attempt + 1 < attempts:
-                    wait = _retry_after(resp)
-                    await asyncio.sleep(wait if wait is not None else _backoff(attempt))
-                    continue
-                return last
-
-            if status >= 300:
-                return _timing({
-                    "error": redact(f"Bark HTTP {status}: {resp.text[:200]}", device_key),
-                    "error_kind": classify_status(status), "retryable": False,
-                    "never_left": False,
-                }, status)
-
-            try:
-                data = resp.json()
-            except Exception:  # noqa: BLE001 — a proxy/captive portal answering 200 with HTML
-                return _timing({"error": redact(f"Bark returned non-JSON: {resp.text[:200]}", device_key),
-                                "error_kind": "bad_format", "retryable": False,
-                                "never_left": False}, status)
-
-            code = data.get("code", 200) if isinstance(data, dict) else 200
-            try:
-                code_int = int(code)
-            except (TypeError, ValueError):
-                code_int = 200
-            if code_int != 200:
-                return _timing({"error": redact(f"Bark rejected: {str(data.get('message') or data)[:200]}", device_key),
-                                "error_kind": "bad_format" if 400 <= code_int < 500 else "server",
-                                "retryable": False, "never_left": False}, status)
-
-            message_id = ""
-            if isinstance(data, dict):
-                message_id = str(data.get("id") or data.get("timestamp") or "")
-            return _timing({"success": True, "message_id": message_id, "queued": True}, status)
+    client = _get_pooled_client(httpx, timeout, client_kwargs)
+    for attempt in range(max(1, attempts)):
+        try:
+            resp = await client.post(url, json=body)
+        except Exception as exc:  # noqa: BLE001 — every transport error becomes a result
+            retryable = _never_left(exc)
+            last = _timing({
+                "error": redact(f"Bark request failed: {type(exc).__name__}: {exc}", device_key),
+                "error_kind": "transient", "retryable": retryable,
+                "never_left": retryable,
+            })
+            if attempt + 1 < attempts and retryable:
+                await asyncio.sleep(_backoff(attempt))
+                continue
+            return last
+        status = resp.status_code
+        if status == 429 or 500 <= status < 600:
+            kind = classify_status(status)
+            last = _timing({
+                "error": redact(f"Bark HTTP {status}: {resp.text[:200]}", device_key),
+                "error_kind": kind, "retryable": True,
+                # The server answered, so the request provably left this host.
+                # Retryable is not the same claim as never-left.
+                "never_left": False,
+            }, status)
+            if attempt + 1 < attempts:
+                wait = _retry_after(resp)
+                await asyncio.sleep(wait if wait is not None else _backoff(attempt))
+                continue
+            return last
+        if status >= 300:
+            return _timing({
+                "error": redact(f"Bark HTTP {status}: {resp.text[:200]}", device_key),
+                "error_kind": classify_status(status), "retryable": False,
+                "never_left": False,
+            }, status)
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001 — a proxy/captive portal answering 200 with HTML
+            return _timing({"error": redact(f"Bark returned non-JSON: {resp.text[:200]}", device_key),
+                            "error_kind": "bad_format", "retryable": False,
+                            "never_left": False}, status)
+        code = data.get("code", 200) if isinstance(data, dict) else 200
+        try:
+            code_int = int(code)
+        except (TypeError, ValueError):
+            code_int = 200
+        if code_int != 200:
+            return _timing({"error": redact(f"Bark rejected: {str(data.get('message') or data)[:200]}", device_key),
+                            "error_kind": "bad_format" if 400 <= code_int < 500 else "server",
+                            "retryable": False, "never_left": False}, status)
+        message_id = ""
+        if isinstance(data, dict):
+            message_id = str(data.get("id") or data.get("timestamp") or "")
+        return _timing({"success": True, "message_id": message_id, "queued": True}, status)
 
     return last
 

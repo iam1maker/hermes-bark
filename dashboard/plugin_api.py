@@ -146,20 +146,42 @@ def _events():
     return _load("events")
 
 
+_MANIFEST_CACHE: tuple[tuple[int, int], dict[str, Any]] | None = None
+_SCHEMA_CACHE: tuple[tuple[int, int], dict[str, Mapping[str, Any]]] | None = None
+
+def _yaml_sig() -> tuple[int, int] | None:
+    try:
+        st = (PLUGIN_DIR / "plugin.yaml").stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
 def _manifest() -> dict[str, Any]:
+    global _MANIFEST_CACHE
+    sig = _yaml_sig()
+    if sig is not None and _MANIFEST_CACHE is not None and _MANIFEST_CACHE[0] == sig:
+        return dict(_MANIFEST_CACHE[1])
     try:
         from utils import fast_safe_load
-
-        return dict(fast_safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8-sig")) or {})
+        parsed = dict(fast_safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8-sig")) or {})
+        if sig is not None:
+            _MANIFEST_CACHE = (sig, parsed)
+        return dict(parsed)
     except Exception:  # noqa: BLE001
         return {}
 
-
 def _schema() -> dict[str, Mapping[str, Any]]:
+    global _SCHEMA_CACHE
+    sig = _yaml_sig()
+    if sig is not None and _SCHEMA_CACHE is not None and _SCHEMA_CACHE[0] == sig:
+        return _SCHEMA_CACHE[1]
     try:
         from hermes_cli.plugins_settings import _manifest_config_schema
 
-        return dict(_manifest_config_schema(PLUGIN_DIR) or {})
+        parsed = dict(_manifest_config_schema(PLUGIN_DIR) or {})
+        if sig is not None:
+            _SCHEMA_CACHE = (sig, parsed)
+        return parsed
     except Exception:  # noqa: BLE001
         raw = _manifest().get("config_schema")
         return {str(k): v for k, v in (raw or {}).items() if isinstance(v, Mapping)}
@@ -284,6 +306,8 @@ def _snapshot(ping: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
     schema = _schema()
+    events_mod = _events()
+    entries = events_mod.recent(400)
     return {
         "ok": True,
         "strings": _bundle(_LANG.get()),
@@ -317,8 +341,8 @@ def _snapshot(ping: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             "subagent_stop": settings.rule("subagent_stop"),
             "quiet_hours": settings.notify.get("quiet_hours") or [],
         },
-        "stats": _events().stats(),
-        "events": _events().recent(8),
+        "stats": events_mod.stats_from_entries(entries),
+        "events": entries[:8],
         "warnings": _warnings(settings, ping),
     }
 

@@ -14,14 +14,11 @@ is no stream to start and no reconnect to schedule.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 from typing import Any, Optional
 
-try:
-    import httpx  # noqa: F401  (dependency probe + push transport)
-    HTTPX_AVAILABLE = True
-except ImportError:  # pragma: no cover - httpx ships with Hermes
-    HTTPX_AVAILABLE = False
+HTTPX_AVAILABLE = importlib.util.find_spec("httpx") is not None
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
